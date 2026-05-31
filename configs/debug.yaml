@@ -1,0 +1,24 @@
+# Debug overrides for fast iteration on subsampled data.
+# Loaded ON TOP of default.yaml via PRISM_CONFIG=configs/debug.yaml.
+
+seed: 42
+
+io:
+  # In debug, restrict to a tiny slice of compounds and cell lines.
+  subsample:
+    enabled: true
+    n_compounds: 20
+    n_cell_lines: 30
+
+dose_response:
+  parallel_jobs: 2
+
+modeling:
+  cv_splits: 3
+  models:
+    elasticnet:
+      l1_ratio_grid: [0.5]
+      alpha_grid: [0.01, 0.1, 1.0]
+    xgboost:
+      n_estimators: 100
+      max_depth: 3

@@ -1,0 +1,155 @@
+# PRISM Repurposing Screen Analysis - Default Configuration
+# All thresholds and analytical decisions live here. Modules NEVER hardcode these.
+# Rationale for each non-trivial value is documented inline or in README.
+
+seed: 42
+
+paths:
+  # Path to the unpacked Corsello bundle. Resolved relative to project root unless absolute.
+  raw: "../prism_takehome/corsello_prism_txbench"
+  interim: "data/interim"
+  processed: "data/processed"
+  outputs: "outputs"
+  logs: "outputs/logs"
+
+io:
+  parquet_compression: "zstd"
+  pseudocount: 1.0                 # added before log2(MFI) to avoid log(0)
+  chunk_size_rows: 250_000         # for chunked CSV reads if needed
+  # pyarrow's CSV reader rejects the leading empty header field used by the
+  # Corsello MFI matrices. Stick with the (robust) C engine for raw reads.
+  pyarrow_engine: false
+
+qc:
+  primary:
+    min_zprime: 0.2                # Z'-factor; >0.5 excellent, >0 acceptable
+    min_ssmd: 2.0                  # strictly standardized mean difference
+    mad_outlier_k: 5               # |x - median| / MAD > k flags a well
+    min_dynamic_range_log2: 1.0    # at least 2x separation between DMSO and pos ctrl medians
+    min_dmso_wells_per_plate: 8    # require enough DMSO replicates for stable median
+  secondary:
+    min_zprime: 0.2
+    spike_in_cv_max: 0.3           # per-well CV of spike-in barcodes; higher means technical failure
+    mad_outlier_k: 5
+
+normalization:
+  replicate_collapse: "median"     # median is robust to plate outliers
+  spike_in:
+    # Identifier convention for inert spike-in barcode rows in the wide MFI matrix.
+    # If the bundle uses a different convention, change this string (e.g. "control_barcode").
+    identifier_keyword: "spike"
+    case_insensitive: true
+  combat:
+    enabled: true
+    bio_covariates: ["compound", "dose_uM"]
+    parametric: true
+  compare_strategies: true         # notebook 04: produce side-by-side spike-in-only vs spike-in+ComBat
+
+hit_calling:
+  viability_threshold: 0.7         # 30% growth inhibition; conservative anchor
+  robust_z_threshold: -2.0         # 2 MADs below per-compound median
+  min_replicate_concordance: 0.5   # require >=2 of 3 replicates to agree on call
+  reproducibility_metric: "spearman_replicate"
+
+triage:
+  selectivity_proxy: "frac_lines_below_viability_0.5"
+  pan_tox_threshold: 0.8           # if >80% of lines are killed -> pan-toxic; deprioritize
+  agreement_metric: "f1"           # vs ground truth secondary list
+
+dose_response:
+  model: "4PL"
+  ic50_bounds_uM: [1.0e-4, 1.0e3]
+  hill_bounds: [0.1, 10.0]
+  top_bounds: [0.5, 1.5]           # constrain top near 1 (DMSO viability) in log10 space
+  bottom_bounds: [-0.2, 1.2]       # allow killing past 0 to handle noise
+  restarts: 1                      # single fit from a data-driven initial guess.
+                                   # On this screen extra restarts did not change
+                                   # the reliable-curve set (the top/bottom/EC50
+                                   # seed is already close), so multistart only
+                                   # added cost on the ~280k pairs.
+  max_nfev: 400                    # least_squares eval cap per fit. A 4-param fit
+                                   # on 8 dose points converges in <100 evals; the
+                                   # cap only bounds non-converging (bad_fit/flat)
+                                   # curves that would burn thousands of evals.
+  min_r2: 0.7
+  min_points_above_threshold: 2    # need at least 2 doses below viability threshold to call active
+  parallel_jobs: -1                # joblib: use all cores
+
+  # Two AUC flavours produced for every fit:
+  #
+  # 1. `auc` (normalized): log-trapezoidal integration over the *actually tested*
+  #    dose range, divided by that range. Robust within-screen comparison; the
+  #    primary metric used for selectivity, biomarkers, and prioritization.
+  #
+  # 2. `paper_style_auc`: integration of the fitted curve over the *fixed*
+  #    Corsello dose range below. Used only for direct comparability with the
+  #    paper. Not used for ranking inside this framework.
+  paper_style_auc:
+    enabled: true
+    dose_range_uM: [0.00061, 10.0]   # 8-point 4x dilution from 10 uM down to ~0.6 nM
+
+selectivity:
+  auc_active_cutoff: 0.7
+  bimodality_dip_p: 0.05           # Hartigan's dip test for bimodality of AUC distribution
+  max_fraction_killed_for_selective: 0.5
+  min_active_lines: 3              # need a few sensitive lines to call selective
+
+biomarkers:
+  fdr_method: "bh"                 # Benjamini-Hochberg
+  fdr_alpha: 0.1
+  confounders: ["lineage"]
+  min_variance: 1.0e-3             # drop features with no signal
+  expression_log_transform: false  # CCLE_expression is already log2(TPM+1)
+  test_method: "ols"               # vectorized; falls back to statsmodels for inference
+  top_n_features_to_report: 25
+
+modeling:
+  cv_splits: 5
+  group_key: "lineage"             # GroupKFold ensures lineage leakage is impossible
+  random_state: 42
+  models:
+    elasticnet:
+      l1_ratio_grid: [0.1, 0.3, 0.5, 0.7, 0.9]
+      alpha_grid: [0.001, 0.01, 0.1, 1.0, 10.0]
+      max_iter: 5000
+    xgboost:
+      n_estimators: 500
+      max_depth: 4
+      learning_rate: 0.05
+      subsample: 0.8
+      colsample_bytree: 0.8
+      reg_alpha: 0.0
+      reg_lambda: 1.0
+  preprocessing:
+    variance_threshold: 1.0e-3
+    univariate_k: 2000             # SelectKBest with f_regression, fit inside each fold
+    standardize: true              # fit inside each fold
+  reporting:
+    top_n_features: 25
+    stability_jaccard_n: 50
+
+moa:
+  enrichment_test: "hypergeometric"
+  min_gene_set_size: 5
+  max_gene_set_size: 500
+  enrichment_fdr_alpha: 0.1
+
+prioritization:
+  weights:
+    selectivity: 0.35
+    biomarker_strength: 0.25
+    mechanism_confidence: 0.20
+    clinical_phase: 0.20
+  clinical_phase_scores:
+    Launched: 1.0
+    Phase 3: 0.85
+    Phase 2: 0.65
+    Phase 1: 0.45
+    Preclinical: 0.20
+    Unknown: 0.10
+
+logging:
+  level: "INFO"
+  format: "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+  date_format: "%Y-%m-%d %H:%M:%S"
+  to_file: true
